@@ -1,18 +1,22 @@
 #include <iostream>
 #include <array>
 #include <chrono>
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <random>
+#include <iomanip>
 #include <windows.h>
 
-// 1. 센서 데이터 한 건을 담을 구조체
+// 센서 데이터 한 건을 담을 구조체
 struct SensorData {
     int id;                                             // 데이터 번호
     double temperature;                                 // 측정된 온도
     std::chrono::steady_clock::time_point timestamp;    //생성된 정확한 시각
 };
 
-// 2. 동적 할당이 전혀 없는 고정 크기 링 버퍼
-// 테스트를 눈으로 쉽게 확인하기 위해 크기를 5칸으로 먼저 만듦. (나중에 100으로 변경할 것)
-constexpr size_t BUFFER_SIZE = 5;
+
+constexpr size_t BUFFER_SIZE = 100;
 
 class RingBuffer {
     private :
@@ -20,66 +24,121 @@ class RingBuffer {
         size_t head_ = 0; // 데이터를 꺼낼 위치
         size_t tail_ = 0; // 데이터를 넣을 위치
         size_t count_ = 0; // 현재 들어있는 데이터 개수
+
+        std::mutex mtx_;                // 자물쇠
+        std::condition_variable cv_;    // 초인종
+        bool is_running_ = true;        // 엔진 작동 여부
     
     public :
-        // 데이터를 넣는 함수 (성공하면 true, 꽉 차 있으면 false)
+        // [생산자용] 자물쇠를 잠그고 데이터를 넣은 뒤 초인종 누르기 
         bool push(const SensorData& data){
+            std::unique_lock<std::mutex> lock(mtx_); // 1. 문 잠그기 (함수 끝나면 자동 해제)
+
             if (count_ == BUFFER_SIZE) {
                 return false; // 버퍼가 꽉 참
             }
             buffer_[tail_] = data;
             tail_ = (tail_ + 1) % BUFFER_SIZE; // 끝에 닿으면 다시 0번으로 회전
             count_++;
+
+            cv_.notify_one(); // 2. 데이터가 들어왔다고 하고 자고 있는 소비자 일꾼 꺠우기  
             return true;          
         }
 
-        // 데이터를 꺼내는 함수 (성공하면 true, 비어 있으면 false)
+        // [소비자용] 데이터가 들어올 때까지 자다가, 초인종이 울리면 꺼내가기
         bool pop(SensorData& out_data) {
-            if (count_ == 0) {
-                return false;
+            std::unique_lock<std::mutex> lock(mtx_); // 1. 문 잠그기
+
+            // 2. 데이터가 0개면 자물쇠를 잠시 풀고 초인종이 울릴 때까지 대기(Sleep)
+            cv_.wait(lock, [this]() { return count_ > 0 || !is_running_;});
+
+            if (count_ == 0 && !is_running_) {
+                return false; // 작업 종료 신호가 오고 남은 데이터도 없으면 퇴근
             }
+
             out_data = buffer_[head_];
             head_ = (head_ + 1) % BUFFER_SIZE; // 끝에 닿으면 다시 0번으로 회전!
             count_--;
             return true; 
         }
 
-        size_t size() const {return count_;}
+        // 모든 데이터 생성이 끝났을 때 소비자 일꾼에게 퇴근하라고 알려주는 함수
+        void stop() {
+            std::unique_lock<std::mutex> lock(mtx_);
+            is_running_ = false;
+            cv_.notify_all(); // 자고 있는 일꾼 모두 깨워서 퇴근시키기 
+        }
 };
 
-// 3. 단일 스레드 입출력 테스트
+// [일꾼 1: 생산자 스레드] 10ms 주기로 가상 센서 데이터 생성
+void producer_task(RingBuffer& rb, int total_samples) {
+    std::mt19937 gen(42);
+    std::uniform_real_distribution<> normal_temp(22.0, 28.0);
+    std::uniform_real_distribution<> spike_temp(85.0, 105.0);
+
+    for (int i = 1; i <= total_samples; ++i) {
+        double temp = (i % 10 == 0) ? spike_temp(gen) : normal_temp(gen);
+
+        SensorData data{i, temp, std::chrono::steady_clock::now()};
+
+        if (!rb.push(data)) {
+            std::cout << "[경고] 버퍼 가득 참! 데이터 유실 ID: " << i << "\n";
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    rb.stop();
+}
+
+// [일꾼 2: 소비자 스레드] 실시간 이동평균 계산 및 이상 탐지
+void consumer_task(RingBuffer& rb) {
+    constexpr size_t WINDOW_SIZE = 5;
+    std::array<double, WINDOW_SIZE> window{}; // 최근 5개 온도 저장용 (Zero-Alloc)
+    size_t win_idx = 0;
+    size_t win_count = 0;
+
+    SensorData data;
+    while (rb.pop(data)) {
+        //          1) window의 win_idx 칸에 현재 온도(data.temperature)를 저장
+        //          2) win_idx를 0~4 사이에서 회전시키기 (% WINDOW_SIZE 활용)
+        window[win_idx] = data.temperature;
+        win_idx = (win_idx + 1) % WINDOW_SIZE;
+        if (win_count < WINDOW_SIZE) {
+            win_count++;
+        }
+
+        double sum = 0.0;
+        for (size_t i = 0; i < win_count; ++i) sum += window[i];
+        double moving_avg = sum / win_count;
+
+        std::cout << std::fixed << std::setprecision(1);
+        if (data.temperature >= 80.0) {
+            std::cout << "🚨 [이상 과열 감지!] ID: " << std::setw(2) << data.id
+                      << " | 현재 온도: " << data.temperature << "°C"
+                      << " | 최근 5개 평균: " << moving_avg << "°C\n";
+        } else if (data.id % 5 == 0) {
+            std::cout << "✅ [정상 수집 중]   ID: " << std::setw(2) << data.id
+                      << " | 현재 온도: " << data.temperature << "°C"
+                      << " | 최근 5개 평균: " << moving_avg << "°C\n";
+        }
+    }
+}
+
 int main() {
     SetConsoleOutputCP(65001);
 
     RingBuffer rb;
+    int total_samples = 50;
 
-    std::cout << "=== [2단계] 링버퍼 회전 테스트 시작 (크기: " << BUFFER_SIZE << ") ===" << std::endl;
+    std::cout << "=== [3단계] 멀티스레드 센서 수집 및 이상 탐지 엔진 가동 ===\n\n";
 
-    // 1) 데이터 4개 연속 넣기
-    for (int i = 1; i <= 4; ++i) {
-        SensorData d{i, 25.0 + i, std::chrono::steady_clock::now()};
-        if (rb.push(d)) {
-            std::cout << "[Push 성공] ID: " << d.id << " (현재 버퍼 개수: " << rb.size() << ")\n";
-        }
-    }
+    std::thread producer(producer_task, std::ref(rb), total_samples);
+    std::thread consumer(consumer_task, std::ref(rb));
 
-    // 2) 데이터 2개 꺼내기 (앞쪽 0번, 1번 칸이 비워짐)
-    SensorData out;
-    for (int i = 0; i < 2; ++i) {
-        if (rb.pop(out)) {
-            std::cout << "  -> [Pop 성공] 꺼낸 ID: " << out.id << ", 온도: " << out.temperature << "도\n";
-        }
-    }
+    producer.join();
+    consumer.join();
 
-    // 3) 다시 데이터 3개 넣기 (배열 끝을 넘어 0번 칸으로 부드럽게 회전하는지 확인)
-    for (int i = 5; i <= 7; ++i) {
-        SensorData d{i, 30.0 + i, std::chrono::steady_clock::now()};
-        if (rb.push(d)) {
-            std::cout << "[회전 Push 성공] ID: " << d.id << " (현재 버퍼 개수: " << rb.size() << ")\n";
-        } else {
-            std::cout << "[Push 실패 - 버퍼 꽉 참] ID: " << d.id << "\n";
-        }
-    }
-
+    std::cout << "\n=== 모든 데이터 처리 완료 ===\n";
     return 0;
 }
