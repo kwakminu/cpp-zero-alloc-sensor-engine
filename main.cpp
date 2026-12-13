@@ -7,6 +7,8 @@
 #include <random>
 #include <iomanip>
 #include <windows.h>
+#include <algorithm>
+#include <limits>
 
 // 센서 데이터 한 건을 담을 구조체
 struct SensorData {
@@ -70,57 +72,77 @@ class RingBuffer {
         }
 };
 
-// [일꾼 1: 생산자 스레드] 10ms 주기로 가상 센서 데이터 생성
-void producer_task(RingBuffer& rb, int total_samples) {
+struct Metrics {
+    size_t processed_count = 0;                                       // 정상 처리된 데이터 수
+    long long total_latency_us = 0;                                   // 평균 계산용 총 지연 시간 합계
+    long long min_latency_us = std::numeric_limits<long long>::max(); // 최소 지연 시간 (아주 큰 값으로 초기화)
+    long long max_latency_us = 0;                                     // 최대 지연 시간 (최악의 지연 추적)
+};
+
+// [일꾼 1: 생산자 스레드]
+void producer_task(RingBuffer& rb, int total_samples, size_t& dropped_count) {
     std::mt19937 gen(42);
     std::uniform_real_distribution<> normal_temp(22.0, 28.0);
     std::uniform_real_distribution<> spike_temp(85.0, 105.0);
 
     for (int i = 1; i <= total_samples; ++i) {
-        double temp = (i % 10 == 0) ? spike_temp(gen) : normal_temp(gen);
+        // 1,000건 중 화면이 지저분해지지 않게 200건마다 과열 주입 (총 5회)
+        double temp = (i % 200 == 0) ? spike_temp(gen) : normal_temp(gen);
 
+        // 버퍼에 넣기 '직전'에 현재 시각(스톱워치 시작)을 찍습니다.
         SensorData data{i, temp, std::chrono::steady_clock::now()};
 
+        // 버퍼가 꽉 차서 넣지 못하면 유실 횟수를 1 올립니다.
         if (!rb.push(data)) {
-            std::cout << "[경고] 버퍼 가득 참! 데이터 유실 ID: " << i << "\n";
+            dropped_count++;
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        // 10건씩 빠르게 몰아넣고 1ms만 쉬며 고속 센서 환경을 재현합니다.
+        if (i % 10 == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
     }
 
     rb.stop();
 }
 
 // [일꾼 2: 소비자 스레드] 실시간 이동평균 계산 및 이상 탐지
-void consumer_task(RingBuffer& rb) {
+void consumer_task(RingBuffer& rb, Metrics& metrics) {
     constexpr size_t WINDOW_SIZE = 5;
-    std::array<double, WINDOW_SIZE> window{}; // 최근 5개 온도 저장용 (Zero-Alloc)
+    std::array<double, WINDOW_SIZE> window{};
     size_t win_idx = 0;
     size_t win_count = 0;
 
     SensorData data;
     while (rb.pop(data)) {
-        //          1) window의 win_idx 칸에 현재 온도(data.temperature)를 저장
-        //          2) win_idx를 0~4 사이에서 회전시키기 (% WINDOW_SIZE 활용)
+        // 이동평균 계산 및 이상 여부 판별
         window[win_idx] = data.temperature;
         win_idx = (win_idx + 1) % WINDOW_SIZE;
-        if (win_count < WINDOW_SIZE) {
-            win_count++;
-        }
+        if (win_count < WINDOW_SIZE) win_count++;
 
         double sum = 0.0;
         for (size_t i = 0; i < win_count; ++i) sum += window[i];
         double moving_avg = sum / win_count;
+        bool is_anomaly = (data.temperature >= 80.0);
 
-        std::cout << std::fixed << std::setprecision(1);
-        if (data.temperature >= 80.0) {
-            std::cout << "🚨 [이상 과열 감지!] ID: " << std::setw(2) << data.id
-                      << " | 현재 온도: " << data.temperature << "°C"
-                      << " | 최근 5개 평균: " << moving_avg << "°C\n";
-        } else if (data.id % 5 == 0) {
-            std::cout << "✅ [정상 수집 중]   ID: " << std::setw(2) << data.id
-                      << " | 현재 온도: " << data.temperature << "°C"
-                      << " | 최근 5개 평균: " << moving_avg << "°C\n";
+        // 화면 출력(std::cout) 전에 스톱워치를 멈추고
+        // (현재 시각 - 생성 시각)을 마이크로초(us)로 변환
+        auto now = std::chrono::steady_clock::now();
+        long long latency_us = std::chrono::duration_cast<std::chrono::microseconds>(now - data.timestamp).count();
+
+        // 성적표(metrics)에 처리 건수, 합계, 최소/최대 지연 시간 누적
+        metrics.processed_count++;
+        metrics.total_latency_us += latency_us;
+        metrics.min_latency_us = std::min(metrics.min_latency_us, latency_us);
+        metrics.max_latency_us = std::max(metrics.max_latency_us, latency_us);
+
+        // 이상 과열일 때만 화면에 로그 + 개별 처리 속도 출력
+        if (is_anomaly) {
+            std::cout << std::fixed << std::setprecision(1);
+            std::cout<< "[이상 과열 감지!] ID: " << std::setw(4) << data.id
+                     << " | 온도: " << data.temperature << "°C"
+                     << " | 평균: " << moving_avg << "°C"
+                     << " | 지연: " << latency_us << " us\n";
         }
     }
 }
@@ -129,16 +151,34 @@ int main() {
     SetConsoleOutputCP(65001);
 
     RingBuffer rb;
-    int total_samples = 50;
+    const int total_samples = 1000; // 총 1,000건 스트레스 테스트
+    size_t dropped_count = 0;       // 생산자 전용 유실 카운터
+    Metrics metrics;                // 소비자 전용 성능 성적표
 
-    std::cout << "=== [3단계] 멀티스레드 센서 수집 및 이상 탐지 엔진 가동 ===\n\n";
+    std::cout << "=== [4단계] Zero-Alloc 센서 엔진 벤치마크 시작 (" << total_samples << "건) ===\n\n";
 
-    std::thread producer(producer_task, std::ref(rb), total_samples);
-    std::thread consumer(consumer_task, std::ref(rb));
+    // 원본 변수를 넘겨야 하므로 std::ref()로 감싸서 전달
+    std::thread producer(producer_task, std::ref(rb), total_samples, std::ref(dropped_count));
+    std::thread consumer(consumer_task, std::ref(rb), std::ref(metrics));
 
     producer.join();
     consumer.join();
 
-    std::cout << "\n=== 모든 데이터 처리 완료 ===\n";
+    // 최종 통계 계산
+    double avg_latency = (metrics.processed_count > 0)
+        ? static_cast<double>(metrics.total_latency_us) / metrics.processed_count
+        : 0.0;
+    double drop_rate = static_cast<double>(dropped_count) / total_samples * 100.0;
+
+    std::cout << "\n================ [최종 성능 벤치마크 리포트] ================\n";
+    std::cout << std::fixed << std::setprecision(2);
+    std::cout << "  • 총 전송 데이터   : " << total_samples << " 건\n";
+    std::cout << "  • 정상 처리 데이터 : " << metrics.processed_count << " 건\n";
+    std::cout << "  • 데이터 유실률    : " << drop_rate << " % (" << dropped_count << " 건 유실)\n";
+    std::cout << "  • 평균 지연 시간   : " << avg_latency << " us\n";
+    std::cout << "  • 최소 / 최대 지연 : " << metrics.min_latency_us << " us / " << metrics.max_latency_us << " us\n";
+    std::cout << "  • 런타임 동적 할당 : 0 회 (Fixed-size RingBuffer)\n";
+    std::cout << "=============================================================\n";
+
     return 0;
 }
